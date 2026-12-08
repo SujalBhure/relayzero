@@ -124,6 +124,7 @@ class PeerConnectionLink {
   private transportReady = false
 
   private activeSends = new Map<string, ActiveSendLoop>()
+  private confirmedBytesByFile = new Map<string, number>()
   private transferredBytes = 0
   private speedBps = 0
   private activeFileName: string | undefined
@@ -513,22 +514,40 @@ class PeerConnectionLink {
       }
 
       case 'download-progress': {
+        const prevConfirmed = this.confirmedBytesByFile.get(msg.fileId) ?? 0
+        if (msg.receivedBytes > prevConfirmed) {
+          this.confirmedBytesByFile.set(msg.fileId, msg.receivedBytes)
+        }
+        const totalConfirmed = Array.from(this.confirmedBytesByFile.values()).reduce(
+          (a, b) => a + b,
+          0
+        )
         const now = performance.now()
         const dt = (now - this.rateLastAt) / 1000
         if (dt >= 0.3) {
-          this.speedBps = Math.max(0, (msg.receivedBytes - this.rateLastBytes) / dt)
+          this.speedBps = Math.max(0, (totalConfirmed - this.rateLastBytes) / dt)
           this.rateLastAt = now
-          this.rateLastBytes = msg.receivedBytes
+          this.rateLastBytes = totalConfirmed
         }
-        this.transferredBytes = msg.receivedBytes
+        this.transferredBytes = Math.max(this.transferredBytes, totalConfirmed)
         this.emitSnapshot()
         return
       }
 
-      case 'file-complete':
+      case 'file-complete': {
+        const sentOffer = this.session.sendFiles.get(msg.fileId)
+        if (sentOffer) {
+          this.confirmedBytesByFile.set(msg.fileId, sentOffer.size)
+          const totalConfirmed = Array.from(this.confirmedBytesByFile.values()).reduce(
+            (a, b) => a + b,
+            0
+          )
+          this.transferredBytes = Math.max(this.transferredBytes, totalConfirmed)
+        }
         this.activeFileName = undefined
         this.emitSnapshot()
         return
+      }
 
       case 'pair-request':
         this.session.events.onPairRequest(

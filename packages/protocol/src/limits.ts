@@ -77,7 +77,8 @@ export function formatBytes(bytes: number): string {
     value /= 1024
     unit++
   }
-  return `${value >= 100 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`
+  const decimals = unit >= 3 && value < 10 ? 2 : value >= 100 || unit === 0 ? 0 : 1
+  return `${value.toFixed(decimals)} ${units[unit]}`
 }
 
 export function formatRate(bytesPerSec: number): string {

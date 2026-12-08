@@ -310,9 +310,9 @@ export function SendView() {
                         </div>
                         <p className='mt-0.5 truncate text-xs text-slate-500 tabular-nums dark:text-slate-400'>
                           {peer.activeFileName
-                            ? `Sending ${peer.activeFileName} · ${formatRate(peer.speedBps)}`
+                            ? `Sending ${peer.activeFileName} · ${formatBytes(peer.transferredBytes)} / ${formatBytes(totalBytes)} · ${formatRate(peer.speedBps)}`
                             : peer.transferredBytes > 0
-                              ? `${formatBytes(peer.transferredBytes)} transferred`
+                              ? `${formatBytes(peer.transferredBytes)} / ${formatBytes(totalBytes)} sent`
                               : peer.authenticated
                                 ? 'Authenticated & ready'
                                 : 'Completing E2E handshake…'}

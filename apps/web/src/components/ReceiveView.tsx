@@ -47,6 +47,20 @@ export function ReceiveView() {
   const [copiedTextId, setCopiedTextId] = useState<string | null>(null)
 
   const totalBytes = receiveFiles.reduce((sum, f) => sum + f.offer.size, 0)
+  const totalReceivedBytes = receiveFiles.reduce(
+    (sum, f) => sum + (f.status === 'completed' ? f.offer.size : f.receivedBytes),
+    0
+  )
+  const overallPct =
+    totalBytes > 0
+      ? Math.min(100, Math.round((totalReceivedBytes / totalBytes) * 100))
+      : receiveFiles.length > 0 && receiveFiles.every((f) => f.status === 'completed')
+        ? 100
+        : 0
+  const activeSpeedBps = receiveFiles.reduce(
+    (sum, f) => sum + (f.status === 'downloading' ? f.speedBps : 0),
+    0
+  )
   const completedCount = receiveFiles.filter((f) => f.status === 'completed').length
   const anyDownloading = receiveFiles.some((f) => f.status === 'downloading')
   const anyPending = receiveFiles.some((f) => f.status === 'idle' || f.status === 'failed')
@@ -111,10 +125,22 @@ export function ReceiveView() {
               )}
             </div>
             <p className='mt-0.5 text-sm text-slate-500 tabular-nums dark:text-slate-400'>
-              {receiveFiles.length} {receiveFiles.length === 1 ? 'file' : 'files'} ({formatBytes(totalBytes)})
+              {receiveFiles.length} {receiveFiles.length === 1 ? 'file' : 'files'}
+              {totalReceivedBytes > 0
+                ? ` · Downloaded ${formatBytes(totalReceivedBytes)} / ${formatBytes(totalBytes)} (${overallPct}%)`
+                : ` (${formatBytes(totalBytes)})`}
+              {anyDownloading && activeSpeedBps > 0 ? ` · ${formatRate(activeSpeedBps)}` : ''}
               {receiveTexts.length > 0 ? ` · ${receiveTexts.length} text snippet` : ''}
               {receivePeer ? ` · From ${receivePeer.deviceName}` : ''}
             </p>
+            {(anyDownloading || (totalReceivedBytes > 0 && totalReceivedBytes < totalBytes)) && (
+              <div className='mt-2 h-1.5 w-full max-w-md overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800'>
+                <div
+                  className='h-full rounded-full bg-blue-600 transition-all duration-200 dark:bg-blue-500'
+                  style={{ width: `${overallPct}%` }}
+                />
+              </div>
+            )}
           </div>
 
           <div className='flex flex-wrap items-center gap-2'>
@@ -222,9 +248,11 @@ export function ReceiveView() {
                         {item.offer.relativePath || item.offer.name}
                       </p>
                       <div className='mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums dark:text-slate-400'>
-                        <span>{formatBytes(item.offer.size)}</span>
-                        {item.status === 'downloading' && (
+                        {item.status === 'downloading' ? (
                           <>
+                            <span className='font-medium text-slate-700 dark:text-slate-200'>
+                              {formatBytes(item.receivedBytes)} / {formatBytes(item.offer.size)}
+                            </span>
                             <span>·</span>
                             <span>{pct}%</span>
                             <span>·</span>
@@ -232,17 +260,30 @@ export function ReceiveView() {
                             <span>·</span>
                             <span>ETA {formatEta(remaining, item.speedBps)}</span>
                           </>
-                        )}
-                        {item.status === 'paused' && <span>· Paused ({pct}%)</span>}
-                        {item.status === 'completed' && (
-                          <span className='font-medium text-emerald-600 dark:text-emerald-400'>
-                            · Saved{item.savedPath ? ` (${item.savedPath})` : ''}
+                        ) : item.status === 'paused' ? (
+                          <span>
+                            Paused · {formatBytes(item.receivedBytes)} / {formatBytes(item.offer.size)} ({pct}%)
                           </span>
-                        )}
-                        {item.status === 'failed' && (
-                          <span className='text-red-600 dark:text-red-400'>
-                            · {item.error ?? 'Failed'}
-                          </span>
+                        ) : item.status === 'completed' ? (
+                          <>
+                            <span>{formatBytes(item.offer.size)}</span>
+                            <span className='font-medium text-emerald-600 dark:text-emerald-400'>
+                              · Downloaded{item.savedPath ? ` (${item.savedPath})` : ''}
+                            </span>
+                          </>
+                        ) : item.status === 'failed' ? (
+                          <>
+                            <span>
+                              {item.receivedBytes > 0
+                                ? `${formatBytes(item.receivedBytes)} / ${formatBytes(item.offer.size)}`
+                                : formatBytes(item.offer.size)}
+                            </span>
+                            <span className='text-red-600 dark:text-red-400'>
+                              · {item.error ?? 'Failed'}
+                            </span>
+                          </>
+                        ) : (
+                          <span>{formatBytes(item.offer.size)}</span>
                         )}
                       </div>
                     </div>

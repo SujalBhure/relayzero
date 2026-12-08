@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ChunkBitmap, chunkRange, computeTotalChunks } from '../src/index'
+import { ChunkBitmap, chunkRange, computeTotalChunks, formatBytes } from '../src/index'
 
 describe('@relayzero/protocol chunker & resume bitmap', () => {
   it('computes chunk counts and byte ranges accurately', () => {
@@ -30,5 +30,12 @@ describe('@relayzero/protocol chunker & resume bitmap', () => {
     expect(restored.has(2)).toBe(false)
     expect(restored.has(4)).toBe(true)
     expect(restored.missingIndices()).toEqual([2, 3, 5, 6, 7, 8, 9])
+  })
+
+  it('formats MB and GB downloaded sizes clearly', () => {
+    expect(formatBytes(0)).toBe('0 B')
+    expect(formatBytes(1.5 * 1024 * 1024)).toBe('1.5 MB')
+    expect(formatBytes(1.25 * 1024 ** 3)).toBe('1.25 GB')
+    expect(formatBytes(12.5 * 1024 ** 3)).toBe('12.5 GB')
   })
 })
