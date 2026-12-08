@@ -5,6 +5,36 @@ import {
   type SignalingServerMessage
 } from '@relayzero/protocol'
 
+export async function copyTextSafely(text: string): Promise<boolean> {
+  if (!text) return false
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fallback below for non-HTTPS LAN origins
+    }
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      ta.setSelectionRange(0, text.length)
+      const ok = document.execCommand('copy')
+      ta.remove()
+      return ok
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
 export function resolveDefaultRelayUrl(): string {
   if (typeof window === 'undefined') return 'ws://127.0.0.1:8787'
   const { protocol, host, port } = window.location
@@ -419,8 +449,12 @@ export class RelaySocketClient {
           best = lane
         }
       }
-      best.send(packet)
-      return
+      try {
+        best.send(packet)
+        return
+      } catch {
+        // Fall through to primary WebSocket if lane closed mid-send
+      }
     }
 
     if (this.ws?.readyState !== WebSocket.OPEN) {

@@ -11,8 +11,8 @@ android {
         applicationId = "app.relayzero.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.2"
     }
 
     buildTypes {
@@ -39,4 +39,15 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.1")
+}
+
+val syncWebAssets by tasks.registering(Sync::class) {
+    val webDist = file("../../web/dist")
+    onlyIf { webDist.exists() }
+    from(webDist)
+    into("src/main/assets/web")
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncWebAssets)
 }

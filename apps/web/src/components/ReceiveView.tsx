@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import { formatBytes, formatEta, formatRate } from '@relayzero/protocol'
 import { useAppStore } from '../store/useAppStore'
+import { copyTextSafely } from '../transport/relayClient'
 import { QrScannerModal } from './QrScannerModal'
 
 export function ReceiveView() {
@@ -177,9 +178,14 @@ export function ReceiveView() {
                   <button
                     type='button'
                     onClick={() => {
-                      void navigator.clipboard.writeText(txt.content)
-                      setCopiedTextId(txt.id)
-                      setTimeout(() => setCopiedTextId(null), 1500)
+                      void copyTextSafely(txt.content).then((ok) => {
+                        if (!ok) return
+                        setCopiedTextId(txt.id)
+                        setTimeout(
+                          () => setCopiedTextId((cur) => (cur === txt.id ? null : cur)),
+                          1500
+                        )
+                      })
                     }}
                     className='inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#182030] dark:text-slate-200'
                   >

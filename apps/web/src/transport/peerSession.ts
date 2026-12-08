@@ -39,7 +39,11 @@ const RTC_CONFIG: RTCConfiguration = {
   ]
 }
 
-const BACKPRESSURE_HIGH_WATER = 16 * 1024 * 1024 // 16 MiB sliding buffer across lanes
+const RELAY_BACKPRESSURE_HIGH_WATER = 16 * 1024 * 1024 // 16 MiB across WebSocket lanes
+const DC_BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024 // Safe headroom below Chromium's ~16 MiB SCTP queue limit
+const DC_BACKPRESSURE_LOW_WATER = 1 * 1024 * 1024
+const MAX_DC_REASSEMBLY_BYTES = 32 * 1024 * 1024
+const MAX_EARLY_INBOUND_PACKETS = 128
 const DC_TAG_SINGLE = 0x00
 const DC_TAG_FRAGMENT = 0x01
 
@@ -109,6 +113,12 @@ class PeerConnectionLink {
   private dcOpen = false
   private dcNextMsgId = 1
   private dcReassembly = new Map<number, { buf: Uint8Array; received: number }>()
+  private dcReassemblyBytes = 0
+  private dcSendQueue: Promise<void> = Promise.resolve()
+  private signalQueue: Promise<void> = Promise.resolve()
+  private pendingAuthProofHex: string | null = null
+  private pendingIceCandidates: RTCIceCandidateInit[] = []
+  private pendingInbound: Uint8Array[] = []
   private relayFallbackTimer: ReturnType<typeof setTimeout> | null = null
   private connectionMode: ConnectionTransportMode = 'encrypted-relay'
   private transportReady = false
@@ -189,10 +199,10 @@ class PeerConnectionLink {
     const bindChannel = (channel: RTCDataChannel) => {
       this.dc = channel
       channel.binaryType = 'arraybuffer'
-      channel.bufferedAmountLowThreshold = 2 * 1024 * 1024
+      channel.bufferedAmountLowThreshold = DC_BACKPRESSURE_LOW_WATER
 
       channel.onopen = () => {
-        if (this.closed) return
+        if (this.closed || this.dc !== channel) return
         if (this.relayFallbackTimer) {
           clearTimeout(this.relayFallbackTimer)
           this.relayFallbackTimer = null
@@ -204,13 +214,21 @@ class PeerConnectionLink {
         this.session.onLinkAuthenticatedAndReady(this)
       }
 
-      channel.onclose = () => {
-        this.dcOpen = false
-        if (!this.closed && this.session.relayMode !== 'direct-only') {
-          this.connectionMode = 'encrypted-relay'
-          this.emitSnapshot()
+      const handleChannelDown = () => {
+        if (this.dc === channel) {
+          this.dcOpen = false
+          this.clearDcReassembly()
+          if (!this.closed && this.session.relayMode !== 'direct-only') {
+            this.connectionMode = 'encrypted-relay'
+            this.transportReady = true
+            this.emitSnapshot()
+            this.session.onLinkAuthenticatedAndReady(this)
+          }
         }
       }
+
+      channel.onclose = handleChannelDown
+      channel.onerror = handleChannelDown
 
       channel.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -237,6 +255,11 @@ class PeerConnectionLink {
     }
   }
 
+  private clearDcReassembly(): void {
+    this.dcReassembly.clear()
+    this.dcReassemblyBytes = 0
+  }
+
   private handleDataChannelPacket(raw: Uint8Array): void {
     if (raw.length < 2) return
     const tag = raw[0]
@@ -251,54 +274,75 @@ class PeerConnectionLink {
       const totalLen = view.getUint32(9, false)
       const slice = raw.subarray(13)
 
+      if (totalLen === 0 || totalLen > MAX_DC_REASSEMBLY_BYTES || offset + slice.byteLength > totalLen) {
+        return
+      }
+
       let entry = this.dcReassembly.get(msgId)
       if (!entry) {
+        while (this.dcReassemblyBytes + totalLen > MAX_DC_REASSEMBLY_BYTES && this.dcReassembly.size > 0) {
+          const oldestKey = this.dcReassembly.keys().next().value
+          if (oldestKey === undefined) break
+          const removed = this.dcReassembly.get(oldestKey)
+          this.dcReassembly.delete(oldestKey)
+          if (removed) this.dcReassemblyBytes = Math.max(0, this.dcReassemblyBytes - removed.buf.byteLength)
+        }
         entry = { buf: new Uint8Array(totalLen), received: 0 }
         this.dcReassembly.set(msgId, entry)
+        this.dcReassemblyBytes += totalLen
       }
+      if (offset + slice.byteLength > entry.buf.byteLength) return
       entry.buf.set(slice, offset)
       entry.received += slice.byteLength
-      if (entry.received >= totalLen) {
+      if (entry.received >= entry.buf.byteLength) {
         this.dcReassembly.delete(msgId)
+        this.dcReassemblyBytes = Math.max(0, this.dcReassemblyBytes - entry.buf.byteLength)
         this.enqueueEncryptedInbound(entry.buf)
       }
     }
   }
 
-  async handleSignal(payload: Record<string, unknown>): Promise<void> {
+  handleSignal(payload: Record<string, unknown>): Promise<void> {
+    const next = this.signalQueue
+      .then(() => this.processSignal(payload))
+      .catch((err) => {
+        if (!this.closed) {
+          console.warn('[RelayZero] Signal handling error:', err)
+        }
+      })
+    this.signalQueue = next
+    return next
+  }
+
+  private async processSignal(payload: Record<string, unknown>): Promise<void> {
     if (this.closed) return
     const kind = payload.kind
 
     if (kind === 'hello') {
       this.peerHello = payload.hello as PeerHelloPacket
       await this.tryEstablishCrypto()
+      if (this.pendingAuthProofHex !== null) {
+        const queuedProof = this.pendingAuthProofHex
+        this.pendingAuthProofHex = null
+        await this.verifyAuthProof(queuedProof)
+      }
       this.emitSnapshot()
       return
     }
 
     if (kind === 'auth') {
       const proofHex = String(payload.proofHex ?? '')
-      if (!this.transcriptHashHex) return
-      const valid = await verifyTopicProof({
-        joinCode: this.session.joinCode,
-        expectedProverRole: this.peerRole,
-        transcriptHashHex: this.transcriptHashHex,
-        localNonceHex: this.localNonceHex,
-        receivedProofHex: proofHex
-      })
-      if (!valid) {
-        this.session.events.onError('Peer failed join-code cryptographic authentication.')
-        this.close()
+      if (!this.transcriptHashHex) {
+        this.pendingAuthProofHex = proofHex
         return
       }
-      this.peerVerified = true
-      this.emitSnapshot()
-      this.session.onLinkAuthenticatedAndReady(this)
+      await this.verifyAuthProof(proofHex)
       return
     }
 
     if (kind === 'rtc-offer' && this.rtc && payload.sdp) {
       await this.rtc.setRemoteDescription(payload.sdp as RTCSessionDescriptionInit)
+      await this.flushPendingIceCandidates()
       const answer = await this.rtc.createAnswer()
       await this.rtc.setLocalDescription(answer)
       this.session.sendSignal(this.peerSessionId, { kind: 'rtc-answer', sdp: answer })
@@ -307,15 +351,65 @@ class PeerConnectionLink {
 
     if (kind === 'rtc-answer' && this.rtc && payload.sdp) {
       await this.rtc.setRemoteDescription(payload.sdp as RTCSessionDescriptionInit)
+      await this.flushPendingIceCandidates()
       return
     }
 
     if (kind === 'rtc-ice' && this.rtc && payload.candidate) {
+      const cand = payload.candidate as RTCIceCandidateInit
+      if (!this.rtc.remoteDescription) {
+        if (this.pendingIceCandidates.length < 128) {
+          this.pendingIceCandidates.push(cand)
+        }
+        return
+      }
       try {
-        await this.rtc.addIceCandidate(payload.candidate as RTCIceCandidateInit)
+        await this.rtc.addIceCandidate(cand)
       } catch {
         // Ignore stale ICE candidates
       }
+    }
+  }
+
+  private async flushPendingIceCandidates(): Promise<void> {
+    if (!this.rtc || this.pendingIceCandidates.length === 0) return
+    const pending = this.pendingIceCandidates
+    this.pendingIceCandidates = []
+    for (const cand of pending) {
+      try {
+        await this.rtc.addIceCandidate(cand)
+      } catch {
+        // Ignore stale ICE candidates
+      }
+    }
+  }
+
+  private async verifyAuthProof(proofHex: string): Promise<void> {
+    if (!this.transcriptHashHex || this.closed) return
+    const valid = await verifyTopicProof({
+      joinCode: this.session.joinCode,
+      expectedProverRole: this.peerRole,
+      transcriptHashHex: this.transcriptHashHex,
+      localNonceHex: this.localNonceHex,
+      receivedProofHex: proofHex
+    })
+    if (!valid) {
+      this.session.events.onError('Peer failed join-code cryptographic authentication.')
+      this.close()
+      return
+    }
+    this.peerVerified = true
+    this.emitSnapshot()
+    this.flushPendingInbound()
+    this.session.onLinkAuthenticatedAndReady(this)
+  }
+
+  private flushPendingInbound(): void {
+    if (this.pendingInbound.length === 0 || !this.cipher || !this.peerVerified) return
+    const buffered = this.pendingInbound
+    this.pendingInbound = []
+    for (const pkt of buffered) {
+      this.enqueueEncryptedInbound(pkt)
     }
   }
 
@@ -356,7 +450,13 @@ class PeerConnectionLink {
   }
 
   enqueueEncryptedInbound(packet: Uint8Array): void {
-    if (this.closed || !this.cipher || !this.peerVerified) return
+    if (this.closed) return
+    if (!this.cipher || !this.peerVerified) {
+      if (this.pendingInbound.length < MAX_EARLY_INBOUND_PACKETS) {
+        this.pendingInbound.push(packet.slice())
+      }
+      return
+    }
     // Start AES-256-GCM decryption immediately in parallel across lanes; serialize only sink writes
     const plainPromise = this.cipher.decrypt(packet)
     plainPromise.catch(() => {})
@@ -456,68 +556,158 @@ class PeerConnectionLink {
     await this.sendEncryptedBytes(encrypted, true)
   }
 
-  private async waitForWritable(): Promise<void> {
-    if (this.closed) return
-    if (this.dcOpen && this.dc) {
-      if (this.dc.bufferedAmount < BACKPRESSURE_HIGH_WATER) return
-      await new Promise<void>((resolve) => {
-        const ch = this.dc!
-        const check = () => {
-          ch.removeEventListener('bufferedamountlow', check)
-          clearTimeout(timer)
-          resolve()
-        }
-        const timer = setTimeout(check, 25)
-        ch.addEventListener('bufferedamountlow', check)
-      })
-      return
-    }
+  private async waitForChannelDrainTick(ch: RTCDataChannel, maxMs: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        ch.removeEventListener('bufferedamountlow', finish)
+        ch.removeEventListener('close', finish)
+        resolve()
+      }
+      ch.addEventListener('bufferedamountlow', finish)
+      ch.addEventListener('close', finish)
+      void backgroundSleeper.sleep(maxMs).then(finish)
+    })
+  }
 
-    while (!this.closed && this.session.relay.bufferedAmount() > BACKPRESSURE_HIGH_WATER) {
+  private async waitForDataChannelDrain(
+    ch: RTCDataChannel,
+    threshold = DC_BACKPRESSURE_HIGH_WATER
+  ): Promise<boolean> {
+    while (
+      !this.closed &&
+      this.dcOpen &&
+      this.dc === ch &&
+      ch.readyState === 'open' &&
+      ch.bufferedAmount >= threshold
+    ) {
+      await this.waitForChannelDrainTick(ch, 12)
+    }
+    return !this.closed && this.dcOpen && this.dc === ch && ch.readyState === 'open'
+  }
+
+  private async waitForRelayWritable(): Promise<void> {
+    while (
+      !this.closed &&
+      this.session.relay.isOpen() &&
+      this.session.relay.bufferedAmount() > RELAY_BACKPRESSURE_HIGH_WATER
+    ) {
       // Unthrottled Web Worker sleep prevents Chrome background tab timer throttling
       await backgroundSleeper.sleep(2)
     }
   }
 
-  private sendOverDataChannel(encrypted: Uint8Array): void {
-    const ch = this.dc!
-    if (encrypted.byteLength + 1 <= WEBRTC_MAX_SLICE_BYTES) {
-      const out = new Uint8Array(encrypted.byteLength + 1)
-      out[0] = DC_TAG_SINGLE
-      out.set(encrypted, 1)
-      ch.send(out.buffer)
-      return
+  private fallbackDataChannelToRelay(): void {
+    this.dcOpen = false
+    this.clearDcReassembly()
+    try {
+      this.dc?.close()
+    } catch {
+      // ignore
+    }
+    this.dc = null
+    if (!this.closed && this.session.relayMode !== 'direct-only') {
+      this.connectionMode = 'encrypted-relay'
+      this.transportReady = true
+      this.emitSnapshot()
+    }
+  }
+
+  private sendBufferWithRetry(ch: RTCDataChannel, buffer: ArrayBuffer): Promise<boolean> {
+    return this.sendFrameWithDrain(ch, buffer)
+  }
+
+  private async sendFrameWithDrain(ch: RTCDataChannel, buffer: ArrayBuffer): Promise<boolean> {
+    const maxAttempts = this.session.relayMode === 'direct-only' ? 12 : 2
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ok = await this.waitForDataChannelDrain(ch, DC_BACKPRESSURE_HIGH_WATER)
+      if (!ok) return false
+
+      try {
+        ch.send(buffer)
+        return true
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const queueFull = /queue is full|buffered|OperationError/i.test(msg)
+        if (!queueFull) {
+          if (this.session.relayMode !== 'direct-only') {
+            this.fallbackDataChannelToRelay()
+            return false
+          }
+          throw err
+        }
+        // Queue hit browser SCTP limit; wait for real low-water drain before retrying or falling back
+        const drained = await this.waitForDataChannelDrain(ch, DC_BACKPRESSURE_LOW_WATER)
+        if (!drained) return false
+        await backgroundSleeper.sleep(15)
+      }
     }
 
-    const msgId = this.dcNextMsgId++ >>> 0
-    const slicePayloadMax = WEBRTC_MAX_SLICE_BYTES - 13
-    const totalLen = encrypted.byteLength
-    for (let offset = 0; offset < totalLen; offset += slicePayloadMax) {
-      const end = Math.min(totalLen, offset + slicePayloadMax)
-      const sliceLen = end - offset
-      const pkt = new Uint8Array(13 + sliceLen)
-      pkt[0] = DC_TAG_FRAGMENT
-      const view = new DataView(pkt.buffer)
-      view.setUint32(1, msgId, false)
-      view.setUint32(5, offset, false)
-      view.setUint32(9, totalLen, false)
-      pkt.set(encrypted.subarray(offset, end), 13)
-      ch.send(pkt.buffer)
+    if (this.session.relayMode !== 'direct-only') {
+      this.fallbackDataChannelToRelay()
+      return false
     }
+    throw new Error('RTCDataChannel send queue remained full')
+  }
+
+  private runSerializedOnDataChannel(task: () => Promise<boolean>): Promise<boolean> {
+    let result = false
+    const run = this.dcSendQueue.then(async () => {
+      result = await task()
+    })
+    this.dcSendQueue = run.catch(() => {})
+    return run.then(() => result)
+  }
+
+  private async sendOverDataChannel(encrypted: Uint8Array): Promise<boolean> {
+    return this.runSerializedOnDataChannel(async () => {
+      const ch = this.dc
+      if (!this.dcOpen || !ch || ch.readyState !== 'open') return false
+
+      if (encrypted.byteLength + 1 <= WEBRTC_MAX_SLICE_BYTES) {
+        const out = new Uint8Array(encrypted.byteLength + 1)
+        out[0] = DC_TAG_SINGLE
+        out.set(encrypted, 1)
+        return this.sendBufferWithRetry(ch, out.buffer)
+      }
+
+      const msgId = this.dcNextMsgId++ >>> 0
+      const slicePayloadMax = WEBRTC_MAX_SLICE_BYTES - 13
+      const totalLen = encrypted.byteLength
+      for (let offset = 0; offset < totalLen; offset += slicePayloadMax) {
+        const end = Math.min(totalLen, offset + slicePayloadMax)
+        const sliceLen = end - offset
+        const pkt = new Uint8Array(13 + sliceLen)
+        pkt[0] = DC_TAG_FRAGMENT
+        const view = new DataView(pkt.buffer)
+        view.setUint32(1, msgId, false)
+        view.setUint32(5, offset, false)
+        view.setUint32(9, totalLen, false)
+        pkt.set(encrypted.subarray(offset, end), 13)
+        const sent = await this.sendBufferWithRetry(ch, pkt.buffer)
+        if (!sent) return false
+      }
+      return true
+    })
   }
 
   private async sendEncryptedBytes(encrypted: Uint8Array, isControl = false): Promise<void> {
     if (this.closed) return
-    await this.waitForWritable()
 
     if (this.dcOpen && this.dc && this.dc.readyState === 'open') {
-      this.sendOverDataChannel(encrypted)
-      return
+      const sentViaDc = await this.sendOverDataChannel(encrypted)
+      if (sentViaDc) return
+      if (this.closed) return
     }
 
     if (this.session.relayMode === 'direct-only') {
       throw new Error('Direct P2P connection is not open')
     }
+
+    await this.waitForRelayWritable()
+    if (this.closed) return
 
     const packet = encodeRelayBinaryPacket(
       this.session.discoveryId,
@@ -658,7 +848,10 @@ class PeerConnectionLink {
       loop.cancelled = true
     }
     this.activeSends.clear()
-    this.dcReassembly.clear()
+    this.clearDcReassembly()
+    this.pendingInbound = []
+    this.pendingIceCandidates = []
+    this.pendingAuthProofHex = null
     try {
       this.dc?.close()
     } catch {
@@ -968,7 +1161,26 @@ export class TransferSessionController {
     if (state.bitmap.has(chunkIndex)) return
 
     const offset = chunkIndex * state.offer.chunkSize
-    await state.sink.writeAt(offset, data)
+    try {
+      await state.sink.writeAt(offset, data)
+    } catch (err) {
+      state.cancelled = true
+      this.downloads.delete(fileId)
+      await state.sink.abort().catch(() => {})
+      for (const link of this.peers.values()) {
+        void link.sendControl({
+          type: 'file-cancel',
+          transferId: state.transferId,
+          fileId,
+          reason: err instanceof Error ? err.message : 'Write failed'
+        })
+      }
+      this.events.onFileFailed(
+        fileId,
+        err instanceof Error ? err.message : 'Failed writing received file chunk'
+      )
+      return
+    }
     state.bitmap.mark(chunkIndex)
     state.receivedBytes += data.byteLength
 
@@ -998,16 +1210,26 @@ export class TransferSessionController {
     }
 
     if (state.bitmap.isComplete) {
-      const res = await state.sink.finish()
-      this.downloads.delete(fileId)
-      this.events.onFileCompleted(fileId, res.savedPath, res.blob)
-      const senderLink = Array.from(this.peers.values())[0]
-      if (senderLink) {
-        void senderLink.sendControl({
-          type: 'file-complete',
-          transferId: state.transferId,
-          fileId
-        })
+      try {
+        const res = await state.sink.finish()
+        this.downloads.delete(fileId)
+        this.events.onFileCompleted(fileId, res.savedPath, res.blob)
+        const senderLink = Array.from(this.peers.values())[0]
+        if (senderLink) {
+          void senderLink.sendControl({
+            type: 'file-complete',
+            transferId: state.transferId,
+            fileId
+          })
+        }
+      } catch (err) {
+        state.cancelled = true
+        this.downloads.delete(fileId)
+        await state.sink.abort().catch(() => {})
+        this.events.onFileFailed(
+          fileId,
+          err instanceof Error ? err.message : 'Failed finalizing saved file'
+        )
       }
     }
   }

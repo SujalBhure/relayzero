@@ -15,10 +15,12 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -44,7 +46,42 @@ class MainActivity : AppCompatActivity() {
         val displayPath: String
     )
 
+    private class OpenReadHandle(
+        val pfd: ParcelFileDescriptor,
+        val fis: FileInputStream,
+        val channel: FileChannel
+    ) {
+        fun closeQuietly() {
+            try { channel.close() } catch (_: Throwable) {}
+            try { fis.close() } catch (_: Throwable) {}
+            try { pfd.close() } catch (_: Throwable) {}
+        }
+    }
+
     private val openWriters = ConcurrentHashMap<String, OpenWriteHandle>()
+    private val openReaders = LinkedHashMap<String, OpenReadHandle>(16, 0.75f, true)
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
+
+    private val webFileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val cb = pendingFileChooserCallback
+            pendingFileChooserCallback = null
+            if (cb == null) return@registerForActivityResult
+            if (result.resultCode != RESULT_OK || result.data == null) {
+                cb.onReceiveValue(null)
+                return@registerForActivityResult
+            }
+            val data = result.data!!
+            val uris = ArrayList<Uri>()
+            data.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+            data.data?.let { if (uris.isEmpty()) uris.add(it) }
+            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        }
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -70,7 +107,19 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ -> }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+            val pending = pendingWebPermissionRequest
+            pendingWebPermissionRequest = null
+            if (pending != null) {
+                val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (hasCam) {
+                    pending.grant(pending.resources)
+                } else {
+                    pending.deny()
+                }
+            }
+        }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -96,9 +145,60 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = WebViewClient()
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
-                request?.grant(request.resources)
+                if (request == null) return
+                val wantsVideo = request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                if (wantsVideo && ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.CAMERA
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    runOnUiThread {
+                        pendingWebPermissionRequest?.deny()
+                        pendingWebPermissionRequest = request
+                        permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                    }
+                    return
+                }
+                runOnUiThread { request.grant(request.resources) }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                if (filePathCallback == null) return false
+                pendingFileChooserCallback?.onReceiveValue(null)
+                pendingFileChooserCallback = filePathCallback
+                return try {
+                    val allowMulti =
+                        fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        val accept = fileChooserParams?.acceptTypes?.firstOrNull { it.isNotBlank() }
+                        type = accept ?: "*/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMulti)
+                    }
+                    webFileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Throwable) {
+                    pendingFileChooserCallback = null
+                    filePathCallback.onReceiveValue(null)
+                    false
+                }
             }
         }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
 
         val initialHash = extractHashFromIntent(intent)
         val url = "http://127.0.0.1:${relayServer.boundPort}/$initialHash"
@@ -114,13 +214,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        synchronized(openReaders) {
+            for (reader in openReaders.values) {
+                reader.closeQuietly()
+            }
+            openReaders.clear()
+        }
         for (entry in openWriters.values) {
             try { entry.channel.close() } catch (_: Throwable) {}
             try { entry.pfd?.close() } catch (_: Throwable) {}
         }
         openWriters.clear()
+        pendingWebPermissionRequest?.deny()
+        pendingWebPermissionRequest = null
+        pendingFileChooserCallback?.onReceiveValue(null)
+        pendingFileChooserCallback = null
         relayServer.stop()
         super.onDestroy()
+    }
+
+    private fun getOrOpenReader(uriString: String): OpenReadHandle? {
+        synchronized(openReaders) {
+            openReaders[uriString]?.let { existing ->
+                if (existing.channel.isOpen) return existing
+                openReaders.remove(uriString)
+                existing.closeQuietly()
+            }
+            val pfd = contentResolver.openFileDescriptor(Uri.parse(uriString), "r") ?: return null
+            val fis = FileInputStream(pfd.fileDescriptor)
+            val handle = OpenReadHandle(pfd, fis, fis.channel)
+            if (openReaders.size >= 16) {
+                val eldestKey = openReaders.keys.firstOrNull()
+                if (eldestKey != null) {
+                    openReaders.remove(eldestKey)?.closeQuietly()
+                }
+            }
+            openReaders[uriString] = handle
+            return handle
+        }
     }
 
     private fun extractHashFromIntent(intent: Intent?): String {
@@ -182,21 +313,19 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun readUriSliceBase64(uriString: String, start: Long, end: Long): String {
-            val uri = Uri.parse(uriString)
             val length = (end - start).coerceAtLeast(0L).toInt()
             if (length == 0) return ""
-            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                FileInputStream(pfd.fileDescriptor).use { fis ->
-                    val ch = fis.channel
-                    ch.position(start)
-                    val buf = ByteBuffer.allocate(length)
-                    while (buf.hasRemaining()) {
-                        if (ch.read(buf) <= 0) break
-                    }
-                    return Base64.encodeToString(buf.array(), 0, buf.position(), Base64.NO_WRAP)
+            val reader = getOrOpenReader(uriString) ?: return ""
+            synchronized(reader) {
+                val buf = ByteBuffer.allocate(length)
+                var pos = start
+                while (buf.hasRemaining()) {
+                    val n = reader.channel.read(buf, pos)
+                    if (n <= 0) break
+                    pos += n
                 }
+                return Base64.encodeToString(buf.array(), 0, buf.position(), Base64.NO_WRAP)
             }
-            return ""
         }
 
         @JavascriptInterface
@@ -256,6 +385,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun closeWriteFile(handleId: String, abort: Boolean) {
             val entry = openWriters.remove(handleId) ?: return
+            try {
+                if (!abort) entry.channel.force(false)
+            } catch (_: Throwable) {}
             try { entry.channel.close() } catch (_: Throwable) {}
             try { entry.pfd?.close() } catch (_: Throwable) {}
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && entry.mediaUri != null) {

@@ -7,7 +7,6 @@ import {
   generateFileId,
   generateJoinCode,
   generatePersistentDeviceIdentity,
-  generateSessionId,
   parseJoinTarget,
   type FileOffer,
   type RelayModeSetting,
@@ -116,6 +115,7 @@ let sessionRelaySocket: RelaySocketClient | null = null
 let activeController: TransferSessionController | null = null
 let receiveSearchTimer: ReturnType<typeof setTimeout> | null = null
 let activeWakeLock: { release: () => Promise<void> } | null = null
+let appInitPromise: Promise<void> | null = null
 const completedBlobs = new Map<string, { path: string; blob: Blob }>()
 
 function ensureRelaySocket(url: string): RelaySocketClient {
@@ -152,10 +152,12 @@ async function selectBestRelayUrl(
   ): Promise<{ url: string; reachable: boolean; hasSender: boolean }> =>
     new Promise((resolve) => {
       let settled = false
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null
       const done = (reachable: boolean, hasSender: boolean) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (fallbackTimer) clearTimeout(fallbackTimer)
         try {
           ws.close()
         } catch {
@@ -168,23 +170,18 @@ async function selectBestRelayUrl(
       const timer = setTimeout(() => done(false, false), 3000)
 
       ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: 'join-room',
-            discoveryId,
-            sessionId: generateSessionId(),
-            role: 'receiver'
-          })
-        )
+        ws.send(JSON.stringify({ type: 'check-room', discoveryId }))
+        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }))
       }
 
       ws.onmessage = (ev) => {
         if (typeof ev.data !== 'string') return
         try {
           const msg = JSON.parse(ev.data) as SignalingServerMessage
-          if (msg.type === 'room-peers') {
-            const hasSender = msg.peers.some((p) => p.role === 'sender')
-            done(true, hasSender)
+          if (msg.type === 'room-status') {
+            done(true, msg.hasSender)
+          } else if (msg.type === 'pong' && !fallbackTimer) {
+            fallbackTimer = setTimeout(() => done(true, false), 250)
           }
         } catch {
           // ignore
@@ -257,6 +254,7 @@ export interface AppStoreState {
   sendPhase: 'selecting' | 'sharing'
   sendJoinCode: string
   sendPeers: ConnectedPeerView[]
+  sendError: string | null
   invitingDeviceKey: string | null
 
   // Receive state
@@ -334,6 +332,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   sendPhase: 'selecting',
   sendJoinCode: '',
   sendPeers: [],
+  sendError: null,
   invitingDeviceKey: null,
 
   receiveCodeInput: '',
@@ -348,7 +347,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   receiveZipBusy: false,
 
   init: async () => {
-    let identity = readJsonStorage<{ devicePubKeyHex: string } | null>(STORAGE_IDENTITY, null)
+    if (appInitPromise) return appInitPromise
+    appInitPromise = (async () => {
+      let identity = readJsonStorage<{ devicePubKeyHex: string } | null>(STORAGE_IDENTITY, null)
     if (!identity?.devicePubKeyHex) {
       identity = await generatePersistentDeviceIdentity()
       writeJsonStorage(STORAGE_IDENTITY, identity)
@@ -474,8 +475,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         void get().joinReceiveSession(fullInput)
       }
     }
-    handleHashJoin()
-    window.addEventListener('hashchange', handleHashJoin)
+      handleHashJoin()
+      window.addEventListener('hashchange', handleHashJoin)
+    })()
+    return appInitPromise
   },
 
   setTab: (tab) => set({ activeTab: tab }),
@@ -611,7 +614,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const ws = ensureRelaySocket(getEffectiveRelayUrl(state.settings))
     const totalBytes = state.sendFiles.reduce((sum, f) => sum + f.size, 0)
 
-    set({ sendPhase: 'sharing', sendJoinCode: joinCode, sendPeers: [] })
+    set({ sendPhase: 'sharing', sendJoinCode: joinCode, sendPeers: [], sendError: null })
     await setBackgroundKeepAlive(
       true,
       'RelayZero Sending in Background',
@@ -653,8 +656,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           onManifestReceived: () => {},
           onFileProgress: () => {},
           onFileCompleted: () => {},
-          onFileFailed: (_id, reason) =>
-            get().pushToast({ title: 'Transfer issue', detail: reason, variant: 'error' }),
+          onFileFailed: (_id, reason) => {
+            set({ sendError: reason })
+            get().pushToast({ title: 'Transfer issue', detail: reason, variant: 'error' })
+          },
           onPairRequest: (peerSessionId, devicePubKeyHex, deviceName, platform) => {
             set({ pendingPairRequest: { peerSessionId, devicePubKeyHex, deviceName, platform } })
           },
@@ -663,8 +668,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             get().pushToast({ title: `Paired with ${deviceName}`, variant: 'success' })
           },
           onSessionEnded: () => {},
-          onError: (message) =>
+          onError: (message) => {
+            set({ sendError: message })
             get().pushToast({ title: 'Session error', detail: message, variant: 'error' })
+          }
         }
       })
 
@@ -692,7 +699,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeController = null
     }
     await setBackgroundKeepAlive(false, '', '')
-    set({ sendPhase: 'selecting', sendJoinCode: '', sendPeers: [] })
+    set({ sendPhase: 'selecting', sendJoinCode: '', sendPeers: [], sendError: null })
   },
 
   invitePairedDevice: async (devicePubKeyHex) => {
@@ -999,21 +1006,47 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     )
 
     const pending = state.receiveFiles.filter((f) => f.status === 'idle' || f.status === 'failed')
+    const waitUntilSlotFree = async () => {
+      while (activeController && get().receivePhase === 'connected') {
+        const activeCount = get().receiveFiles.filter((f) => f.status === 'downloading').length
+        if (activeCount < 2) break
+        await new Promise((r) => setTimeout(r, 80))
+      }
+    }
+
     for (const item of pending) {
+      if (!activeController || get().receivePhase !== 'connected') break
+      await waitUntilSlotFree()
+      if (!activeController || get().receivePhase !== 'connected') break
+
       set((s) => ({
         receiveFiles: s.receiveFiles.map((f) =>
           f.offer.id === item.offer.id ? { ...f, status: 'downloading', error: undefined } : f
         )
       }))
-      await activeController.requestDownload({
-        peerSessionId: state.receivePeerSessionId,
-        transferId: state.receiveTransferId,
-        offer: item.offer,
-        autoSaveFolder: state.settings.autoDownloadToFolder
-          ? state.settings.downloadFolderPath
-          : null,
-        directoryHandle
-      })
+      try {
+        await activeController.requestDownload({
+          peerSessionId: state.receivePeerSessionId,
+          transferId: state.receiveTransferId,
+          offer: item.offer,
+          autoSaveFolder: state.settings.autoDownloadToFolder
+            ? state.settings.downloadFolderPath
+            : null,
+          directoryHandle
+        })
+      } catch (err) {
+        set((s) => ({
+          receiveFiles: s.receiveFiles.map((f) =>
+            f.offer.id === item.offer.id
+              ? {
+                  ...f,
+                  status: 'failed',
+                  error: err instanceof Error ? err.message : 'Download failed'
+                }
+              : f
+          )
+        }))
+      }
     }
   },
 

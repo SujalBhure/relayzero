@@ -130,6 +130,8 @@ export class RelayZeroServer {
   private readonly startedAt = Date.now()
 
   private udpSocket: dgram.Socket | null = null
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private readonly socketAlive = new WeakMap<WebSocket, boolean>()
   private boundPort = 8787
   private relayedPackets = 0
   private relayedBytes = 0
@@ -150,6 +152,29 @@ export class RelayZeroServer {
       req.socket?.setNoDelay?.(true)
       this.handleWsConnection(socket)
     })
+
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.wss.clients) {
+        if (this.socketAlive.get(client) === false) {
+          this.cleanupSocket(client)
+          try {
+            client.terminate()
+          } catch {
+            // ignore
+          }
+          continue
+        }
+        this.socketAlive.set(client, false)
+        try {
+          if (client.readyState === WebSocket.OPEN) {
+            client.ping()
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }, 20000)
+    this.heartbeatTimer.unref()
   }
 
   getStats(): RelayStats {
@@ -265,6 +290,10 @@ export class RelayZeroServer {
   }
 
   async close(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
     if (this.udpSocket) {
       try {
         this.udpSocket.close()
@@ -377,8 +406,14 @@ export class RelayZeroServer {
 
   private handleWsConnection(socket: WebSocket): void {
     this.socketRooms.set(socket, new Set())
+    this.socketAlive.set(socket, true)
+
+    socket.on('pong', () => {
+      this.socketAlive.set(socket, true)
+    })
 
     socket.on('message', (data, isBinary) => {
+      this.socketAlive.set(socket, true)
       if (isBinary) {
         this.handleBinaryFrame(socket, data)
         return
@@ -466,6 +501,19 @@ export class RelayZeroServer {
       case 'ping':
         this.sendJson(socket, { type: 'pong', ts: msg.ts })
         return
+
+      case 'check-room': {
+        const cleanDisc = msg.discoveryId.trim().toLowerCase()
+        const room = this.rooms.get(cleanDisc)
+        const peers = room ? Array.from(room.peers.values()) : []
+        this.sendJson(socket, {
+          type: 'room-status',
+          discoveryId: cleanDisc,
+          hasSender: peers.some((p) => p.role === 'sender'),
+          peerCount: peers.length
+        })
+        return
+      }
 
       case 'join-room':
         this.joinRoom(socket, msg.discoveryId, msg.sessionId, msg.role)

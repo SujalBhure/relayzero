@@ -337,6 +337,7 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
         val header = ("HTTP/1.1 $status OK\r\n" +
             "Content-Type: $mime\r\n" +
             "Content-Length: ${body.size}\r\n" +
+            "Connection: close\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
             "Cache-Control: no-cache\r\n\r\n").toByteArray(Charsets.UTF_8)
         output.write(header)
@@ -417,6 +418,7 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
                 } else if (len == 127L) {
                     len = din.readLong()
                 }
+                if (len < 0L || len > 8L * 1024L * 1024L) break
                 val maskKey = if (masked) ByteArray(4).also { din.readFully(it) } else null
                 val payload = ByteArray(len.toInt())
                 din.readFully(payload)
@@ -482,6 +484,17 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
                 client.sendText(JSONObject().apply {
                     put("type", "pong")
                     put("ts", json.optLong("ts"))
+                }.toString())
+            }
+            "check-room" -> {
+                val disc = json.optString("discoveryId").lowercase()
+                val room = rooms[disc]
+                val peers = room?.peers?.values?.toList() ?: emptyList()
+                client.sendText(JSONObject().apply {
+                    put("type", "room-status")
+                    put("discoveryId", disc)
+                    put("hasSender", peers.any { it.role == "sender" })
+                    put("peerCount", peers.size)
                 }.toString())
             }
             "join-room" -> {
@@ -609,6 +622,9 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
         val peer = room.peers[sess] ?: return
         if (peer.primary !== client) return
         room.peers.remove(sess)
+        for (lane in peer.dataLanes) {
+            try { lane.socket.close() } catch (_: Throwable) {}
+        }
         val leftMsg = JSONObject().apply {
             put("type", "peer-left")
             put("discoveryId", disc)

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { formatBytes, formatRate } from '@relayzero/protocol'
 import { useAppStore } from '../store/useAppStore'
+import { copyTextSafely } from '../transport/relayClient'
 import { QrMatrix } from './QrMatrix'
 
 async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
@@ -78,6 +79,7 @@ export function SendView() {
     sendPhase,
     sendJoinCode,
     sendPeers,
+    sendError,
     lanShareOrigins,
     selectedLanOrigin,
     pairedDevices,
@@ -128,7 +130,11 @@ export function SendView() {
   }
 
   const copyValue = async (kind: 'code' | 'link', value: string) => {
-    await navigator.clipboard.writeText(value)
+    const ok = await copyTextSafely(value)
+    if (!ok) {
+      pushToast({ title: 'Copy blocked', detail: 'Copy manually from the box.', variant: 'error' })
+      return
+    }
     setCopiedKey(kind)
     setTimeout(() => setCopiedKey((cur) => (cur === kind ? null : cur)), 1800)
   }
@@ -165,6 +171,12 @@ export function SendView() {
             End session
           </button>
         </div>
+
+        {sendError && (
+          <div className='rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'>
+            Transfer issue: {sendError}
+          </div>
+        )}
 
         <div className='grid gap-5 md:grid-cols-[224px_minmax(0,1fr)]'>
           <div className='flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#121722]'>

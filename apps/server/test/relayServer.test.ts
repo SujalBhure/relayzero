@@ -178,4 +178,51 @@ describe('RelayZeroServer', () => {
     senderWs.close()
     receiverWs.close()
   })
+
+  it('answers check-room queries without emitting phantom peer-joined events to sender', async () => {
+    const server = new RelayZeroServer()
+    servers.push(server)
+    const { port } = await server.listen(0, '127.0.0.1')
+
+    const joinCode = generateJoinCode()
+    const discoveryId = await deriveDiscoveryId(joinCode)
+    const senderWs = new WebSocket(`ws://127.0.0.1:${port}`)
+    const probeWs = new WebSocket(`ws://127.0.0.1:${port}`)
+    await Promise.all([
+      new Promise<void>((r) => senderWs.once('open', () => r())),
+      new Promise<void>((r) => probeWs.once('open', () => r()))
+    ])
+
+    let senderSawPeerJoined = false
+    senderWs.on('message', (d, isBin) => {
+      if (isBin) return
+      const m = JSON.parse(d.toString('utf8')) as SignalingServerMessage
+      if (m.type === 'peer-joined') senderSawPeerJoined = true
+    })
+
+    const emptyStatusPromise = waitForMessage(probeWs, (m) => m.type === 'room-status')
+    probeWs.send(JSON.stringify({ type: 'check-room', discoveryId }))
+    const emptyStatus = await emptyStatusPromise
+    expect(emptyStatus.type === 'room-status' && emptyStatus.hasSender).toBe(false)
+
+    const roomPeersPromise = waitForMessage(senderWs, (m) => m.type === 'room-peers')
+    senderWs.send(
+      JSON.stringify({
+        type: 'join-room',
+        discoveryId,
+        sessionId: generateSessionId(),
+        role: 'sender'
+      })
+    )
+    await roomPeersPromise
+
+    const activeStatusPromise = waitForMessage(probeWs, (m) => m.type === 'room-status')
+    probeWs.send(JSON.stringify({ type: 'check-room', discoveryId }))
+    const activeStatus = await activeStatusPromise
+    expect(activeStatus.type === 'room-status' && activeStatus.hasSender).toBe(true)
+    expect(senderSawPeerJoined).toBe(false)
+
+    senderWs.close()
+    probeWs.close()
+  })
 })

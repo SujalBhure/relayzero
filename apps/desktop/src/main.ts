@@ -37,6 +37,7 @@ let isQuitting = false
 
 const approvedReadPaths = new Set<string>()
 const openReaders = new Map<string, fsp.FileHandle>()
+const readerRefCounts = new Map<string, number>()
 const openWriters = new Map<string, { handle: fsp.FileHandle; targetPath: string }>()
 
 function resolveWebDist(): string {
@@ -296,20 +297,37 @@ ipcMain.handle(
     let fh = openReaders.get(resolved)
     if (!fh) {
       fh = await fsp.open(resolved, 'r')
-      if (openReaders.size > 32) {
-        const firstKey = openReaders.keys().next().value
-        if (firstKey) {
-          const old = openReaders.get(firstKey)
-          openReaders.delete(firstKey)
-          void old?.close().catch(() => {})
+      if (openReaders.size >= 32) {
+        for (const [candidateKey, candidateHandle] of openReaders.entries()) {
+          if ((readerRefCounts.get(candidateKey) ?? 0) === 0) {
+            openReaders.delete(candidateKey)
+            void candidateHandle.close().catch(() => {})
+            break
+          }
         }
       }
       openReaders.set(resolved, fh)
     }
-    const len = Math.max(0, end - start)
-    const buf = Buffer.allocUnsafe(len)
-    const { bytesRead } = await fh.read(buf, 0, len, start)
-    return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead)
+
+    readerRefCounts.set(resolved, (readerRefCounts.get(resolved) ?? 0) + 1)
+    try {
+      const len = Math.max(0, end - start)
+      const buf = Buffer.allocUnsafe(len)
+      let totalRead = 0
+      while (totalRead < len) {
+        const { bytesRead } = await fh.read(buf, totalRead, len - totalRead, start + totalRead)
+        if (bytesRead <= 0) break
+        totalRead += bytesRead
+      }
+      return new Uint8Array(buf.buffer, buf.byteOffset, totalRead)
+    } finally {
+      const next = (readerRefCounts.get(resolved) ?? 1) - 1
+      if (next <= 0) {
+        readerRefCounts.delete(resolved)
+      } else {
+        readerRefCounts.set(resolved, next)
+      }
+    }
   }
 )
 
@@ -336,7 +354,8 @@ ipcMain.handle(
     const safeRel = sanitizeRelativePath(relativePath)
     const resolvedRoot = path.resolve(targetDir)
     const targetPath = path.resolve(resolvedRoot, safeRel)
-    if (!targetPath.startsWith(resolvedRoot)) {
+    const relCheck = path.relative(resolvedRoot, targetPath)
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
       throw new Error('Invalid destination path')
     }
 
@@ -353,7 +372,19 @@ ipcMain.handle(
   async (_ev, { handleId, offset, bytes }: { handleId: string; offset: number; bytes: Uint8Array }) => {
     const entry = openWriters.get(handleId)
     if (!entry) throw new Error('Invalid file write handle')
-    await entry.handle.write(bytes, 0, bytes.byteLength, offset)
+    let written = 0
+    while (written < bytes.byteLength) {
+      const res = await entry.handle.write(
+        bytes,
+        written,
+        bytes.byteLength - written,
+        offset + written
+      )
+      if (res.bytesWritten <= 0) {
+        throw new Error('Failed writing chunk bytes to disk')
+      }
+      written += res.bytesWritten
+    }
   }
 )
 

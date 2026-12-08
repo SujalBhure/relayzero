@@ -78,6 +78,10 @@ export type SignalingClientMessage =
       type: 'ping'
       ts: number
     }
+  | {
+      type: 'check-room'
+      discoveryId: string
+    }
 
 export type SignalingServerMessage =
   | {
@@ -119,6 +123,12 @@ export type SignalingServerMessage =
   | {
       type: 'pong'
       ts: number
+    }
+  | {
+      type: 'room-status'
+      discoveryId: string
+      hasSender: boolean
+      peerCount: number
     }
   | {
       type: 'error'

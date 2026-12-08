@@ -59,7 +59,7 @@ export function QrScannerModal({ open, onClose, onDetected }: QrScannerModalProp
           stream = mediaStream
           if (videoRef.current) {
             videoRef.current.srcObject = mediaStream
-            void videoRef.current.play()
+            void videoRef.current.play().catch(() => {})
           }
           setCameraActive(true)
           setError(null)
@@ -84,16 +84,27 @@ export function QrScannerModal({ open, onClose, onDetected }: QrScannerModalProp
   const handleImagePick = async (file: File | undefined) => {
     if (!file) return
     setError(null)
+    let bitmap: ImageBitmap | null = null
     try {
-      const bitmap = await createImageBitmap(file)
-      const canvas = document.createElement('canvas')
-      canvas.width = bitmap.width
-      canvas.height = bitmap.height
-      const ctx = canvas.getContext('2d')
-      if (!ctx) throw new Error('Canvas unavailable')
-      ctx.drawImage(bitmap, 0, 0)
-      const img = ctx.getImageData(0, 0, canvas.width, canvas.height)
-      const decoded = jsQR(img.data, img.width, img.height)
+      bitmap = await createImageBitmap(file)
+      const tryDecodeAt = (maxDim: number | null) => {
+        const scale =
+          maxDim && Math.max(bitmap!.width, bitmap!.height) > maxDim
+            ? maxDim / Math.max(bitmap!.width, bitmap!.height)
+            : 1
+        const w = Math.max(1, Math.round(bitmap!.width * scale))
+        const h = Math.max(1, Math.round(bitmap!.height * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) throw new Error('Canvas unavailable')
+        ctx.drawImage(bitmap!, 0, 0, w, h)
+        const img = ctx.getImageData(0, 0, w, h)
+        return jsQR(img.data, img.width, img.height)
+      }
+
+      const decoded = tryDecodeAt(null) ?? tryDecodeAt(1024) ?? tryDecodeAt(512)
       const code = extractJoinCode(decoded?.data)
       if (!code || !decoded?.data) {
         setError('No valid RelayZero QR code found in that image.')
@@ -103,6 +114,8 @@ export function QrScannerModal({ open, onClose, onDetected }: QrScannerModalProp
       onClose()
     } catch {
       setError('Could not read the selected image.')
+    } finally {
+      bitmap?.close()
     }
   }
 
