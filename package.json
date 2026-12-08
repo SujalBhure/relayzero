@@ -1,0 +1,26 @@
+{
+  "name": "relayzero",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RelayZero — Unlimited, unthrottled, end-to-end encrypted P2P & relay file transfer with all Pro capabilities included free.",
+  "license": "Apache-2.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "start": "node apps/server/dist/index.js",
+    "desktop": "npm run start -w apps/desktop",
+    "dist:exe": "npm run build && npm run dist:exe -w apps/desktop",
+    "build": "npm run build -w packages/protocol && npm run build -w apps/server && npm run build -w apps/web && npm run build -w apps/desktop",
+    "dev:server": "npm run dev -w apps/server",
+    "dev:web": "npm run dev -w apps/web",
+    "dev:desktop": "npm run dev -w apps/desktop",
+    "test": "npm test -w packages/protocol && npm test -w apps/server && npm test -w apps/web",
+    "typecheck": "npm run typecheck -w packages/protocol && npm run typecheck -w apps/server && npm run typecheck -w apps/web && npm run typecheck -w apps/desktop"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  }
+}

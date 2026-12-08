@@ -1,0 +1,16 @@
+node_modules/
+dist/
+out/
+release/
+web-dist/
+build/
+.gradle/
+local.properties
+apps/android/app/src/main/assets/web/
+*.exe
+*.apk
+*.aab
+*.blockmap
+*.log
+.DS_Store
+.env

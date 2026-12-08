@@ -1,0 +1,28 @@
+{
+  "name": "@relayzero/desktop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/main.cjs",
+  "author": "RelayZero",
+  "description": "RelayZero Desktop App — Up to 1 Gbps+ encrypted P2P & blind relay file transfer.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "build": "tsc --noEmit -p tsconfig.json && esbuild src/main.ts --bundle --platform=node --format=cjs --outfile=dist/main.cjs --external:electron && node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.copyFileSync('src/preload.cjs','dist/preload.cjs')\" && node scripts/prepare-assets.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "dev": "npm run build -w ../web && npm run build && electron .",
+    "start": "npm run build && electron .",
+    "dist:exe": "npm run build && electron-builder --win --x64 --config electron-builder.json --publish never"
+  },
+  "dependencies": {
+    "@relayzero/protocol": "1.0.0",
+    "@relayzero/server": "1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "44.4.4",
+    "electron-builder": "^26.8.1",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.9.3"
+  }
+}
