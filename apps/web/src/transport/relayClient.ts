@@ -56,6 +56,26 @@ export async function fetchServerLanUrls(wsUrl: string): Promise<string[]> {
   }
 }
 
+export async function discoverLanSenders(
+  localWsUrl: string,
+  discoveryId: string
+): Promise<string[]> {
+  try {
+    const normalized = normalizeRelayWsUrl(localWsUrl)
+    if (!normalized) return []
+    const httpUrl = normalized.replace(/^ws/i, 'http')
+    const res = await fetch(
+      `${httpUrl}/discover?discoveryId=${encodeURIComponent(discoveryId)}`,
+      { signal: AbortSignal.timeout(2000) }
+    )
+    if (!res.ok) return []
+    const data = (await res.json()) as { wsUrls?: string[] }
+    return Array.isArray(data.wsUrls) ? data.wsUrls : []
+  } catch {
+    return []
+  }
+}
+
 export async function probeRelayServer(wsUrl: string): Promise<RelayProbeResult> {
   const normalized = normalizeRelayWsUrl(wsUrl)
   if (!normalized) return { ok: false, error: 'Invalid relay URL' }

@@ -149,14 +149,9 @@ class PeerConnectionLink {
     } else if (typeof RTCPeerConnection !== 'undefined') {
       this.setupWebRtc()
       if (this.session.relayMode !== 'direct-only') {
-        this.relayFallbackTimer = setTimeout(() => {
-          if (!this.dcOpen && !this.closed) {
-            this.connectionMode = 'encrypted-relay'
-            this.transportReady = true
-            this.emitSnapshot()
-            this.session.onLinkAuthenticatedAndReady(this)
-          }
-        }, DIRECT_CONNECT_TIMEOUT_MS)
+        // Ready immediately via E2E relay so manifest appears in <100ms; WebRTC upgrades automatically when open
+        this.connectionMode = 'encrypted-relay'
+        this.transportReady = true
       }
     } else if (this.session.relayMode !== 'direct-only') {
       this.connectionMode = 'encrypted-relay'

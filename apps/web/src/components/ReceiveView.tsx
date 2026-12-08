@@ -23,6 +23,7 @@ export function ReceiveView() {
   const {
     receiveCodeInput,
     receivePhase,
+    receiveStatusText,
     receiveError,
     receivePeer,
     receiveFiles,
@@ -63,8 +64,8 @@ export function ReceiveView() {
       <div className='rounded-xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-[#121722]'>
         <div className='mx-auto h-8 w-8 animate-spin rounded-full border-2 border-slate-200 border-t-blue-600 dark:border-slate-700 dark:border-t-blue-400' />
         <h1 className='mt-4 text-lg font-semibold'>Connecting to sender…</h1>
-        <p className='mt-1 text-sm text-slate-500 dark:text-slate-400'>
-          Verifying join code proof, establishing E2E AES-256-GCM keys, and racing Direct P2P vs Encrypted Relay.
+        <p className='mt-1 font-mono text-xs text-slate-500 dark:text-slate-400'>
+          {receiveStatusText || 'Verifying join code proof and locating sender…'}
         </p>
         {receiveError && (
           <p className='mt-3 text-xs font-medium text-red-600 dark:text-red-400'>{receiveError}</p>

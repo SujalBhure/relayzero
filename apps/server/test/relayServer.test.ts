@@ -77,6 +77,13 @@ describe('RelayZeroServer', () => {
     expect(healthRes.status).toBe(200)
     const health = (await healthRes.json()) as { ok: boolean }
     expect(health.ok).toBe(true)
+
+    const discoverRes = await fetch(
+      `http://127.0.0.1:${port}/discover?discoveryId=${'ab'.repeat(32)}`
+    )
+    expect(discoverRes.status).toBe(200)
+    const discover = (await discoverRes.json()) as { wsUrls: string[] }
+    expect(Array.isArray(discover.wsUrls)).toBe(true)
   })
 
   it('relays E2E encrypted chunks blindly with zero cap and zero throttling', async () => {

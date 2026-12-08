@@ -58,6 +58,64 @@ export function extractJoinCode(raw: string | null | undefined): string | null {
   return null
 }
 
+export interface ParsedJoinTarget {
+  joinCode: string
+  relayUrls: string[]
+}
+
+function httpOriginToWs(origin: string): string | null {
+  try {
+    const u = new URL(origin)
+    if (u.protocol === 'http:') u.protocol = 'ws:'
+    else if (u.protocol === 'https:') u.protocol = 'wss:'
+    else if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null
+    return u.toString().replace(/\/$/, '')
+  } catch {
+    return null
+  }
+}
+
+function isLoopbackHost(wsUrl: string): boolean {
+  try {
+    const u = new URL(wsUrl)
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1'
+  } catch {
+    return false
+  }
+}
+
+export function parseJoinTarget(raw: string | null | undefined): ParsedJoinTarget | null {
+  const joinCode = extractJoinCode(raw)
+  if (!joinCode || !raw) return null
+
+  const trimmed = raw.trim()
+  const relayUrls: string[] = []
+  const addUrl = (candidate: string | null) => {
+    if (!candidate) return
+    if (!relayUrls.includes(candidate)) relayUrls.push(candidate)
+  }
+
+  try {
+    const u = new URL(trimmed)
+    const originWs = httpOriginToWs(u.origin)
+    if (originWs && !isLoopbackHost(originWs)) {
+      addUrl(originWs)
+    }
+    const extraParam = u.searchParams.get('r')
+    if (extraParam) {
+      for (const item of extraParam.split(',')) {
+        const clean = item.trim()
+        const ws = /^wss?:\/\//i.test(clean) ? clean.replace(/\/$/, '') : httpOriginToWs(clean)
+        if (ws && !isLoopbackHost(ws)) addUrl(ws)
+      }
+    }
+  } catch {
+    // Raw 64-char hex code without URL
+  }
+
+  return { joinCode, relayUrls }
+}
+
 export function isValidJoinCode(raw: string | null | undefined): boolean {
   return extractJoinCode(raw) !== null
 }

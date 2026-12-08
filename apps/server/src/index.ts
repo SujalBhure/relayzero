@@ -19,7 +19,7 @@ const port = Number(process.env.PORT || process.env.RELAYZERO_PORT || 8787)
 const host = process.env.HOST || '0.0.0.0'
 const webDistDir = resolveDefaultWebDist()
 
-const server = new RelayZeroServer({ webDistDir })
+const server = new RelayZeroServer({ webDistDir, enableUdpDiscovery: true })
 const bound = await server.listen(port, host)
 
 console.log(

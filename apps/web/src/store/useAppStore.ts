@@ -1,17 +1,21 @@
 import { create } from 'zustand'
 import {
   ChunkBitmap,
-  extractJoinCode,
+  deriveDiscoveryId,
   formatBytes,
   formatRate,
   generateFileId,
   generateJoinCode,
   generatePersistentDeviceIdentity,
+  generateSessionId,
+  parseJoinTarget,
   type FileOffer,
   type RelayModeSetting,
+  type SignalingServerMessage,
   type TextOffer
 } from '@relayzero/protocol'
 import {
+  discoverLanSenders,
   fetchServerLanUrls,
   normalizeRelayWsUrl,
   RelaySocketClient,
@@ -37,6 +41,7 @@ const STORAGE_DEVICE_NAME = 'relayzero.deviceName.v1'
 const STORAGE_PAIRED = 'relayzero.pairedDevices.v1'
 const STORAGE_SETTINGS = 'relayzero.settings.v1'
 const STORAGE_THEME = 'relayzero.theme.v1'
+const CONNECT_SEARCH_TIMEOUT_MS = 15000
 
 function detectPlatformName(): string {
   if (window.relayZeroDesktop?.isDesktop) {
@@ -107,7 +112,9 @@ const initialSettings: RelaySettingsState = {
 }
 
 let sharedRelaySocket: RelaySocketClient | null = null
+let sessionRelaySocket: RelaySocketClient | null = null
 let activeController: TransferSessionController | null = null
+let receiveSearchTimer: ReturnType<typeof setTimeout> | null = null
 let activeWakeLock: { release: () => Promise<void> } | null = null
 const completedBlobs = new Map<string, { path: string; blob: Blob }>()
 
@@ -118,6 +125,81 @@ function ensureRelaySocket(url: string): RelaySocketClient {
     sharedRelaySocket.setUrl(url)
   }
   return sharedRelaySocket
+}
+
+function clearReceiveTimeout(): void {
+  if (receiveSearchTimer) {
+    clearTimeout(receiveSearchTimer)
+    receiveSearchTimer = null
+  }
+}
+
+/**
+ * Probes candidate relay WebSocket URLs in parallel and returns the best reachable one:
+ * - Prefers an endpoint whose room already contains an active sender
+ * - Falls back to the fastest reachable WebSocket endpoint
+ */
+async function selectBestRelayUrl(
+  candidates: string[],
+  discoveryId: string
+): Promise<string | null> {
+  const unique = Array.from(new Set(candidates.filter(Boolean)))
+  if (unique.length === 0) return null
+  if (unique.length === 1) return unique[0]!
+
+  const probeOne = (
+    wsUrl: string
+  ): Promise<{ url: string; reachable: boolean; hasSender: boolean }> =>
+    new Promise((resolve) => {
+      let settled = false
+      const done = (reachable: boolean, hasSender: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        resolve({ url: wsUrl, reachable, hasSender })
+      }
+
+      const ws = new WebSocket(wsUrl)
+      const timer = setTimeout(() => done(false, false), 3000)
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'join-room',
+            discoveryId,
+            sessionId: generateSessionId(),
+            role: 'receiver'
+          })
+        )
+      }
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return
+        try {
+          const msg = JSON.parse(ev.data) as SignalingServerMessage
+          if (msg.type === 'room-peers') {
+            const hasSender = msg.peers.some((p) => p.role === 'sender')
+            done(true, hasSender)
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      ws.onerror = () => done(false, false)
+      ws.onclose = () => done(false, false)
+    })
+
+  const results = await Promise.all(unique.map((u) => probeOne(u)))
+  const withSender = results.find((r) => r.hasSender)
+  if (withSender) return withSender.url
+  const reachable = results.find((r) => r.reachable)
+  return reachable ? reachable.url : null
 }
 
 async function setBackgroundKeepAlive(active: boolean, title: string, detail: string): Promise<void> {
@@ -157,6 +239,7 @@ export interface AppStoreState {
   platform: string
   relayConnected: boolean
   lanShareOrigins: string[]
+  selectedLanOrigin: string | null
   pairedDevices: PairedDevice[]
   incomingInvite: IncomingInvite | null
   pendingPairRequest: {
@@ -179,6 +262,7 @@ export interface AppStoreState {
   // Receive state
   receiveCodeInput: string
   receivePhase: 'idle' | 'connecting' | 'connected' | 'ended'
+  receiveStatusText: string
   receiveError: string | null
   receivePeerSessionId: string | null
   receiveTransferId: string | null
@@ -192,6 +276,7 @@ export interface AppStoreState {
   setTab: (tab: AppTab) => void
   setTheme: (theme: ThemeMode) => void
   setDeviceName: (name: string) => void
+  setSelectedLanOrigin: (origin: string) => void
   updateSettings: (patch: Partial<RelaySettingsState>) => Promise<void>
   pushToast: (toast: Omit<ToastNotice, 'id'>) => void
   dismissToast: (id: string) => void
@@ -237,6 +322,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   platform: detectPlatformName(),
   relayConnected: false,
   lanShareOrigins: [],
+  selectedLanOrigin: null,
   pairedDevices: readJsonStorage<PairedDevice[]>(STORAGE_PAIRED, []),
   incomingInvite: null,
   pendingPairRequest: null,
@@ -252,6 +338,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   receiveCodeInput: '',
   receivePhase: 'idle',
+  receiveStatusText: '',
   receiveError: null,
   receivePeerSessionId: null,
   receiveTransferId: null,
@@ -281,13 +368,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         embedRelayEnabled: relayInfo.running,
         embedRelayPort: relayInfo.port
       }
-      set({ settings: nextSettings, lanShareOrigins: relayInfo.lanUrls })
+      set({
+        settings: nextSettings,
+        lanShareOrigins: relayInfo.lanUrls,
+        selectedLanOrigin: relayInfo.lanUrls[0] ?? null
+      })
 
       window.relayZeroDesktop.onDeepLink((url) => {
-        const extracted = extractJoinCode(url)
-        if (extracted) {
-          set({ activeTab: 'receive', receiveCodeInput: extracted })
-          void get().joinReceiveSession(extracted)
+        const parsed = parseJoinTarget(url)
+        if (parsed) {
+          set({ activeTab: 'receive', receiveCodeInput: url })
+          void get().joinReceiveSession(url)
         }
       })
     }
@@ -295,7 +386,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (window.relayZeroAndroid?.isAndroidApp?.()) {
       try {
         const lanUrls = JSON.parse(window.relayZeroAndroid.getLanUrlsJson()) as string[]
-        set({ lanShareOrigins: lanUrls })
+        set({ lanShareOrigins: lanUrls, selectedLanOrigin: lanUrls[0] ?? null })
       } catch {
         // ignore
       }
@@ -327,7 +418,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
         if (cur.lanShareOrigins.length === 0) {
           void fetchServerLanUrls(effUrl).then((urls) => {
-            if (urls.length > 0) set({ lanShareOrigins: urls })
+            if (urls.length > 0) {
+              set({ lanShareOrigins: urls, selectedLanOrigin: urls[0] ?? null })
+            }
           })
         }
       })
@@ -373,11 +466,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await connectPresence()
 
     const handleHashJoin = () => {
-      const urlCode = extractJoinCode(window.location.hash)
-      if (urlCode) {
+      const target = parseJoinTarget(window.location.href)
+      if (target) {
+        const fullInput = window.location.href
         window.history.replaceState(null, '', window.location.pathname)
-        set({ activeTab: 'receive', receiveCodeInput: urlCode })
-        void get().joinReceiveSession(urlCode)
+        set({ activeTab: 'receive', receiveCodeInput: fullInput })
+        void get().joinReceiveSession(fullInput)
       }
     }
     handleHashJoin()
@@ -410,6 +504,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  setSelectedLanOrigin: (origin) => set({ selectedLanOrigin: origin }),
+
   updateSettings: async (patch) => {
     const next = { ...get().settings, ...patch }
     if (patch.embedRelayEnabled !== undefined && window.relayZeroDesktop?.isDesktop) {
@@ -420,7 +516,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       next.embedRelayEnabled = info.running
       next.embedRelayPort = info.port
       if (info.url) next.defaultUrl = info.url
-      set({ lanShareOrigins: info.lanUrls })
+      set({ lanShareOrigins: info.lanUrls, selectedLanOrigin: info.lanUrls[0] ?? null })
     }
     if (patch.runInBackgroundTray !== undefined && window.relayZeroDesktop?.isDesktop) {
       await window.relayZeroDesktop.setBackgroundTray(patch.runInBackgroundTray)
@@ -622,23 +718,29 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setReceiveCodeInput: (code) => set({ receiveCodeInput: code, receiveError: null }),
 
   joinReceiveSession: async (rawCode) => {
-    const code = extractJoinCode(rawCode)
-    if (!code) {
+    const parsed = parseJoinTarget(rawCode)
+    if (!parsed) {
       set({ receiveError: 'Enter a valid 64-character join code or share link.' })
       return
     }
 
+    clearReceiveTimeout()
     if (activeController) {
       await activeController.close()
       activeController = null
     }
+    if (sessionRelaySocket) {
+      sessionRelaySocket.disconnect()
+      sessionRelaySocket = null
+    }
     completedBlobs.clear()
 
     const state = get()
-    const ws = ensureRelaySocket(getEffectiveRelayUrl(state.settings))
+    const localDefaultUrl = getEffectiveRelayUrl(state.settings)
 
     set({
       receivePhase: 'connecting',
+      receiveStatusText: 'Discovering sender on LAN & relay endpoints…',
       receiveError: null,
       receiveFiles: [],
       receiveTexts: [],
@@ -649,8 +751,47 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await setBackgroundKeepAlive(true, 'RelayZero Receiving in Background', 'Connecting…')
 
     try {
+      const discoveryId = await deriveDiscoveryId(parsed.joinCode)
+      const udpLanUrls = await discoverLanSenders(localDefaultUrl, discoveryId)
+      const isLocalLoopback =
+        /^wss?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(localDefaultUrl)
+      const candidates = [
+        ...parsed.relayUrls,
+        ...udpLanUrls,
+        ...(!isLocalLoopback || (parsed.relayUrls.length === 0 && udpLanUrls.length === 0)
+          ? [localDefaultUrl]
+          : [])
+      ]
+
+      const chosenUrl = await selectBestRelayUrl(candidates, discoveryId)
+      if (!chosenUrl) {
+        const triedText = Array.from(new Set(candidates)).join(', ')
+        throw new Error(
+          `Could not reach sender on (${triedText}). Ensure both devices are on the same Wi-Fi and port 8787 is allowed in Windows Firewall, or configure the same custom relay URL in Settings.`
+        )
+      }
+
+      set({
+        receiveStatusText: `Connected to ${chosenUrl} — waiting for sender handshake…`
+      })
+
+      const ws = new RelaySocketClient(chosenUrl)
+      sessionRelaySocket = ws
+
+      receiveSearchTimer = setTimeout(() => {
+        if (get().receivePhase === 'connecting') {
+          void get().endReceiveSession().then(() => {
+            set({
+              receivePhase: 'idle',
+              receiveStatusText: '',
+              receiveError: `Timed out waiting for sender on ${chosenUrl}. Check that the sender is still sharing, both devices are on the same Wi-Fi, and port 8787 is allowed through firewall.`
+            })
+          })
+        }
+      }, CONNECT_SEARCH_TIMEOUT_MS)
+
       const controller = await TransferSessionController.create({
-        joinCode: code,
+        joinCode: parsed.joinCode,
         role: 'receiver',
         relay: ws,
         relayMode: state.settings.mode,
@@ -658,18 +799,29 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         platform: state.platform,
         devicePubKeyHex: state.devicePubKeyHex,
         events: {
-          onPeerUpdated: (peer) => set({ receivePeer: peer }),
+          onPeerUpdated: (peer) => {
+            set({
+              receivePeer: peer,
+              receiveStatusText: peer.authenticated
+                ? `Authenticated with ${peer.deviceName} — fetching file list…`
+                : `Found ${peer.deviceName} — completing E2E encryption handshake…`
+            })
+          },
           onPeerRemoved: () => {
+            clearReceiveTimeout()
             set((s) => ({
               receivePhase: s.receiveFiles.length > 0 ? 'ended' : 'idle',
+              receiveStatusText: '',
               receiveError:
                 s.receiveFiles.length === 0 ? 'Sender disconnected before sharing files.' : null
             }))
             void setBackgroundKeepAlive(false, '', '')
           },
           onManifestReceived: (peerSessionId, transferId, files, texts) => {
+            clearReceiveTimeout()
             set({
               receivePhase: 'connected',
+              receiveStatusText: '',
               receivePeerSessionId: peerSessionId,
               receiveTransferId: transferId,
               receiveTexts: texts,
@@ -715,9 +867,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   : rf
               )
             }))
-            const stillBusy = get().receiveFiles.some(
-              (f) => f.status === 'downloading'
-            )
+            const stillBusy = get().receiveFiles.some((f) => f.status === 'downloading')
             if (!stillBusy) {
               void setBackgroundKeepAlive(false, '', '')
             }
@@ -737,11 +887,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             get().pushToast({ title: `Paired with ${deviceName}`, variant: 'success' })
           },
           onSessionEnded: (reason) => {
-            set({ receivePhase: 'ended' })
+            clearReceiveTimeout()
+            set({ receivePhase: 'ended', receiveStatusText: '' })
             void setBackgroundKeepAlive(false, '', '')
             get().pushToast({ title: reason })
           },
           onError: (message) => {
+            clearReceiveTimeout()
             set({ receiveError: message })
           }
         }
@@ -749,23 +901,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       activeController = controller
     } catch (err) {
+      clearReceiveTimeout()
       await setBackgroundKeepAlive(false, '', '')
       set({
         receivePhase: 'idle',
+        receiveStatusText: '',
         receiveError: err instanceof Error ? err.message : 'Could not connect to relay server'
       })
     }
   },
 
   endReceiveSession: async () => {
+    clearReceiveTimeout()
     if (activeController) {
       await activeController.close()
       activeController = null
+    }
+    if (sessionRelaySocket) {
+      sessionRelaySocket.disconnect()
+      sessionRelaySocket = null
     }
     await setBackgroundKeepAlive(false, '', '')
     completedBlobs.clear()
     set({
       receivePhase: 'idle',
+      receiveStatusText: '',
       receiveError: null,
       receiveFiles: [],
       receiveTexts: [],

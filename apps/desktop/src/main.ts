@@ -68,7 +68,7 @@ function relayInfoSnapshot() {
 
 async function startEmbeddedRelay(port = 8787) {
   if (embeddedRelay) return relayInfoSnapshot()
-  const server = new RelayZeroServer({ webDistDir: resolveWebDist() })
+  const server = new RelayZeroServer({ webDistDir: resolveWebDist(), enableUdpDiscovery: true })
   try {
     const bound = await server.listen(port, '0.0.0.0')
     embeddedRelay = server

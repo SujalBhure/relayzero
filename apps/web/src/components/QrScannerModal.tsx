@@ -38,7 +38,7 @@ export function QrScannerModal({ open, onClose, onDetected }: QrScannerModalProp
             const code = extractJoinCode(decoded.data)
             if (code) {
               stopped = true
-              onDetected(code)
+              onDetected(decoded.data)
               onClose()
               return
             }
@@ -50,7 +50,7 @@ export function QrScannerModal({ open, onClose, onDetected }: QrScannerModalProp
 
     if (navigator.mediaDevices?.getUserMedia) {
       navigator.mediaDevices
-        .getUserMedia({ video: { facingMode: 'environment' } })
+        .getUserMedia({ video: { facingMode: { ideal: 'environment' } } })
         .then((mediaStream) => {
           if (stopped) {
             mediaStream.getTracks().forEach((t) => t.stop())
@@ -95,11 +95,11 @@ export function QrScannerModal({ open, onClose, onDetected }: QrScannerModalProp
       const img = ctx.getImageData(0, 0, canvas.width, canvas.height)
       const decoded = jsQR(img.data, img.width, img.height)
       const code = extractJoinCode(decoded?.data)
-      if (!code) {
+      if (!code || !decoded?.data) {
         setError('No valid RelayZero QR code found in that image.')
         return
       }
-      onDetected(code)
+      onDetected(decoded.data)
       onClose()
     } catch {
       setError('Could not read the selected image.')

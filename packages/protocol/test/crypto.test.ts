@@ -17,6 +17,7 @@ import {
   generateJoinCode,
   generateRandomHex,
   generateSessionId,
+  parseJoinTarget,
   RELAY_MAX_BYTES,
   RELAY_THROTTLE_BYTES_PER_SEC,
   SessionCipher,
@@ -34,13 +35,25 @@ describe('@relayzero/protocol crypto & unlimited policy', () => {
     expect(exceedsRelayLimit(fiveHundredGb)).toBe(false)
   })
 
-  it('extracts join codes from raw hex, URL fragments, and deep links', () => {
+  it('extracts join codes and relay endpoints from URLs and deep links', () => {
     const code = generateJoinCode()
     expect(code).toMatch(/^[0-9a-f]{64}$/)
     expect(extractJoinCode(code.toUpperCase())).toBe(code)
     expect(extractJoinCode(`https://relayzero.local/#${code}`)).toBe(code)
     expect(extractJoinCode(`relayzero://join/${code}`)).toBe(code)
     expect(extractJoinCode('not-a-code')).toBeNull()
+
+    const parsedLan = parseJoinTarget(
+      `http://192.168.1.42:8787/?r=http://10.0.0.5:8787#${code}`
+    )
+    expect(parsedLan).toEqual({
+      joinCode: code,
+      relayUrls: ['ws://192.168.1.42:8787', 'ws://10.0.0.5:8787']
+    })
+
+    // Loopback URLs should not override the receiver's own target list
+    const parsedLoop = parseJoinTarget(`http://127.0.0.1:8787/#${code}`)
+    expect(parsedLoop).toEqual({ joinCode: code, relayUrls: [] })
   })
 
   it('derives an opaque discovery ID that does not expose the join code', async () => {

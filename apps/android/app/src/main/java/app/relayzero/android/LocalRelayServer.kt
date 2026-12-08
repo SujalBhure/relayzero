@@ -8,7 +8,10 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -28,6 +31,7 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
 
     private val executor = Executors.newCachedThreadPool()
     private var serverSocket: ServerSocket? = null
+    private var udpSocket: DatagramSocket? = null
     @Volatile private var running = false
     var boundPort: Int = requestedPort
         private set
@@ -74,6 +78,7 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
                 }
                 serverSocket = ss
                 boundPort = ss.localPort
+                startUdpDiscovery()
                 while (running) {
                     val sock = ss.accept()
                     sock.tcpNoDelay = true
@@ -89,26 +94,119 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
 
     fun stop() {
         running = false
+        try { udpSocket?.close() } catch (_: Throwable) {}
+        udpSocket = null
         try {
             serverSocket?.close()
         } catch (_: Throwable) {}
         serverSocket = null
     }
 
-    fun lanHttpUrls(): List<String> {
-        val out = ArrayList<String>()
+    private fun startUdpDiscovery() {
+        executor.execute {
+            try {
+                val ds = DatagramSocket(48787).apply { broadcast = true }
+                udpSocket = ds
+                val buf = ByteArray(512)
+                while (running && !ds.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    ds.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                    if (!msg.startsWith("RELAYZERO_WHO:")) continue
+                    val discId = msg.removePrefix("RELAYZERO_WHO:").lowercase()
+                    val room = rooms[discId] ?: continue
+                    val hasSender = room.peers.values.any { it.role == "sender" }
+                    if (!hasSender) continue
+                    val replyBytes = "RELAYZERO_HERE:$boundPort:$discId".toByteArray(Charsets.UTF_8)
+                    val replyPkt = DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port)
+                    ds.send(replyPkt)
+                }
+            } catch (_: Throwable) {
+                // Non-fatal if UDP discovery port unavailable
+            }
+        }
+    }
+
+    private fun discoverLanSenders(discoveryId: String, timeoutMs: Int = 900): List<String> {
+        val found = LinkedHashSet<String>()
+        val cleanId = discoveryId.trim().lowercase()
+        if (cleanId.length != 64) return emptyList()
+
+        val localRoom = rooms[cleanId]
+        if (localRoom != null && localRoom.peers.values.any { it.role == "sender" }) {
+            found.add("ws://127.0.0.1:$boundPort")
+        }
+
         try {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            for (iface in Collections.list(ifaces)) {
-                if (iface.isLoopback || !iface.isUp) continue
-                for (addr in Collections.list(iface.inetAddresses)) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        out.add("http://${addr.hostAddress}:$boundPort")
+            DatagramSocket().use { ds ->
+                ds.broadcast = true
+                ds.soTimeout = 200
+                val msg = "RELAYZERO_WHO:$cleanId".toByteArray(Charsets.UTF_8)
+                val targets = LinkedHashSet<InetAddress>()
+                targets.add(InetAddress.getByName("255.255.255.255"))
+                try {
+                    for (iface in Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                        if (iface.isLoopback || !iface.isUp) continue
+                        for (ia in iface.interfaceAddresses) {
+                            ia.broadcast?.let { targets.add(it) }
+                        }
+                    }
+                } catch (_: Throwable) {}
+
+                for (target in targets) {
+                    try {
+                        ds.send(DatagramPacket(msg, msg.size, target, 48787))
+                    } catch (_: Throwable) {}
+                }
+
+                val deadline = System.currentTimeMillis() + timeoutMs
+                val buf = ByteArray(512)
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        ds.receive(pkt)
+                        val txt = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                        if (txt.startsWith("RELAYZERO_HERE:")) {
+                            val parts = txt.split(":")
+                            val port = parts.getOrNull(1)?.toIntOrNull() ?: continue
+                            val respId = parts.getOrNull(2)?.lowercase() ?: continue
+                            if (respId == cleanId && port > 0) {
+                                found.add("ws://${pkt.address.hostAddress}:$port")
+                            }
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // continue until deadline
                     }
                 }
             }
         } catch (_: Throwable) {}
-        return out
+
+        return found.toList()
+    }
+
+    fun lanHttpUrls(): List<String> {
+        val scored = ArrayList<Pair<String, Int>>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            for (iface in Collections.list(ifaces)) {
+                if (iface.isLoopback || !iface.isUp) continue
+                val name = iface.name.lowercase()
+                if (name.startsWith("dummy") || name.startsWith("rmnet") || name.startsWith("tun")) continue
+                for (addr in Collections.list(iface.inetAddresses)) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (ip.startsWith("169.254.")) continue
+                        var score = 0
+                        if (name.startsWith("wlan") || name.startsWith("ap")) score += 100
+                        if (ip.startsWith("192.168.")) score += 50
+                        else if (ip.startsWith("10.")) score += 30
+                        scored.add("http://$ip:$boundPort" to score)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        scored.sortByDescending { it.second }
+        return scored.map { it.first }
     }
 
     private fun handleClient(socket: Socket) {
@@ -122,7 +220,9 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
 
             val firstLine = headers.firstOrNull() ?: return
             val parts = firstLine.split(" ")
-            val path = parts.getOrNull(1)?.substringBefore("?") ?: "/"
+            val fullTarget = parts.getOrNull(1) ?: "/"
+            val path = fullTarget.substringBefore("?")
+            val query = fullTarget.substringAfter("?", "")
             val wsKey = headers.firstOrNull { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }
                 ?.substringAfter(":")?.trim()
 
@@ -144,7 +244,7 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
                 return
             }
 
-            serveHttp(path, output)
+            serveHttp(path, query, output)
             socket.close()
         } catch (_: Throwable) {
             try { socket.close() } catch (_: Throwable) {}
@@ -169,12 +269,25 @@ class LocalRelayServer(private val assets: AssetManager, private val requestedPo
         return lines
     }
 
-    private fun serveHttp(rawPath: String, output: OutputStream) {
+    private fun serveHttp(rawPath: String, rawQuery: String, output: OutputStream) {
         if (rawPath == "/health") {
             val body = JSONObject().apply {
                 put("ok", true)
                 put("service", "relayzero-android-relay")
                 put("activeRooms", rooms.size)
+            }.toString().toByteArray(Charsets.UTF_8)
+            writeHttpResponse(output, 200, "application/json; charset=utf-8", body)
+            return
+        }
+        if (rawPath == "/discover") {
+            val disc = rawQuery.split("&")
+                .firstOrNull { it.startsWith("discoveryId=") }
+                ?.substringAfter("=")
+                ?.trim()
+                ?: ""
+            val urls = discoverLanSenders(disc)
+            val body = JSONObject().apply {
+                put("wsUrls", JSONArray(urls))
             }.toString().toByteArray(Charsets.UTF_8)
             writeHttpResponse(output, 200, "application/json; charset=utf-8", body)
             return

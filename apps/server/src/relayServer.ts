@@ -1,3 +1,4 @@
+import dgram from 'node:dgram'
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -10,10 +11,13 @@ import {
   type SignalingServerMessage
 } from '@relayzero/protocol'
 
+export const LAN_DISCOVERY_UDP_PORT = 48787
+
 export interface RelayServerOptions {
   port?: number
   host?: string
   webDistDir?: string
+  enableUdpDiscovery?: boolean
 }
 
 export interface RelayStats {
@@ -59,18 +63,57 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2'
 }
 
+const VIRTUAL_IFACE_PATTERN =
+  /(vethernet|wsl|hyper-v|virtualbox|vbox|vmware|vmnet|docker|br-|virbr|tun|tap|utun|wg|loopback|isatap|teredo)/i
+
+function scoreLanInterface(name: string, address: string): number {
+  if (address.startsWith('169.254.')) return -1000 // Link-local APIPA
+  let score = 0
+  if (VIRTUAL_IFACE_PATTERN.test(name)) score -= 500
+  if (/^(wi-?fi|wlan|en\d|eth\d|ethernet)/i.test(name)) score += 100
+  if (/wi-?fi|wlan/i.test(name)) score += 40
+  if (address.startsWith('192.168.') && !address.startsWith('192.168.56.')) score += 60
+  else if (address.startsWith('10.')) score += 40
+  else if (/^172\.(1[6-9]|2\d|3[01])\./.test(address)) score += 10
+  return score
+}
+
 export function listLocalLanIpv4s(): string[] {
   const ifaces = os.networkInterfaces()
-  const ips: string[] = []
-  for (const entries of Object.values(ifaces)) {
+  const candidates: Array<{ address: string; score: number }> = []
+  for (const [name, entries] of Object.entries(ifaces)) {
     if (!entries) continue
     for (const info of entries) {
-      if (info.family === 'IPv4' && !info.internal) {
-        ips.push(info.address)
+      if (info.family === 'IPv4' && !info.internal && !info.address.startsWith('169.254.')) {
+        candidates.push({
+          address: info.address,
+          score: scoreLanInterface(name, info.address)
+        })
       }
     }
   }
-  return ips
+  candidates.sort((a, b) => b.score - a.score)
+  const nonVirtual = candidates.filter((c) => c.score > -200).map((c) => c.address)
+  return nonVirtual.length > 0 ? nonVirtual : candidates.map((c) => c.address)
+}
+
+function subnetBroadcastAddresses(): string[] {
+  const out = new Set<string>(['255.255.255.255'])
+  const ifaces = os.networkInterfaces()
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal && info.netmask) {
+        const ipParts = info.address.split('.').map(Number)
+        const maskParts = info.netmask.split('.').map(Number)
+        if (ipParts.length === 4 && maskParts.length === 4) {
+          const bcast = ipParts.map((p, i) => (p! | (~maskParts[i]! & 0xff)) >>> 0).join('.')
+          out.add(bcast)
+        }
+      }
+    }
+  }
+  return Array.from(out)
 }
 
 export class RelayZeroServer {
@@ -83,23 +126,27 @@ export class RelayZeroServer {
   private readonly devices = new Map<string, ConnectedDevice>()
   private readonly socketDevices = new Map<WebSocket, string>()
   private readonly webDistDir?: string
+  private readonly enableUdpDiscovery: boolean
   private readonly startedAt = Date.now()
 
+  private udpSocket: dgram.Socket | null = null
   private boundPort = 8787
   private relayedPackets = 0
   private relayedBytes = 0
 
   constructor(options: RelayServerOptions = {}) {
     this.webDistDir = options.webDistDir
-    this.httpServer = http.createServer((req, res) => this.handleHttp(req, res))
+    this.enableUdpDiscovery = options.enableUdpDiscovery ?? false
+    this.httpServer = http.createServer((req, res) => {
+      void this.handleHttp(req, res)
+    })
     this.wss = new WebSocketServer({
       server: this.httpServer,
-      perMessageDeflate: false, // Zero compression overhead for 1 Gbps+ encrypted binary frames
+      perMessageDeflate: false,
       maxPayload: 64 * 1024 * 1024
     })
 
     this.wss.on('connection', (socket, req) => {
-      // Disable Nagle's algorithm for minimal latency at high speed
       req.socket?.setNoDelay?.(true)
       this.handleWsConnection(socket)
     })
@@ -123,12 +170,109 @@ export class RelayZeroServer {
         const addr = this.httpServer.address()
         const resolvedPort = typeof addr === 'object' && addr ? addr.port : port
         this.boundPort = resolvedPort
+        if (this.enableUdpDiscovery) {
+          this.startUdpResponder()
+        }
         resolve({ port: resolvedPort, host })
       })
     })
   }
 
+  private startUdpResponder(): void {
+    try {
+      const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true })
+      sock.on('message', (msg, rinfo) => {
+        const text = msg.toString('utf8').trim()
+        if (!text.startsWith('RELAYZERO_WHO:')) return
+        const discoveryId = text.slice('RELAYZERO_WHO:'.length).toLowerCase()
+        const room = this.rooms.get(discoveryId)
+        if (!room) return
+        const hasSender = Array.from(room.peers.values()).some((p) => p.role === 'sender')
+        if (!hasSender) return
+        const reply = Buffer.from(`RELAYZERO_HERE:${this.boundPort}:${discoveryId}`, 'utf8')
+        sock.send(reply, rinfo.port, rinfo.address)
+      })
+      sock.on('error', () => {
+        // Non-fatal if another instance already holds UDP discovery port
+      })
+      sock.bind(LAN_DISCOVERY_UDP_PORT, '0.0.0.0', () => {
+        try {
+          sock.setBroadcast(true)
+        } catch {
+          // ignore
+        }
+      })
+      this.udpSocket = sock
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private discoverLanSenders(discoveryId: string, timeoutMs = 900): Promise<string[]> {
+    return new Promise((resolve) => {
+      const found = new Set<string>()
+      const cleanId = discoveryId.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(cleanId)) {
+        resolve([])
+        return
+      }
+
+      // Check local rooms too in case sender is on same host
+      const localRoom = this.rooms.get(cleanId)
+      if (localRoom && Array.from(localRoom.peers.values()).some((p) => p.role === 'sender')) {
+        found.add(`ws://127.0.0.1:${this.boundPort}`)
+      }
+
+      let probe: dgram.Socket | null = null
+      try {
+        probe = dgram.createSocket('udp4')
+        probe.on('message', (msg, rinfo) => {
+          const text = msg.toString('utf8').trim()
+          if (!text.startsWith('RELAYZERO_HERE:')) return
+          const parts = text.split(':')
+          const port = Number(parts[1])
+          const respId = (parts[2] ?? '').toLowerCase()
+          if (respId === cleanId && Number.isFinite(port) && port > 0) {
+            found.add(`ws://${rinfo.address}:${port}`)
+          }
+        })
+        probe.on('error', () => {})
+        probe.bind(0, '0.0.0.0', () => {
+          try {
+            probe?.setBroadcast(true)
+            const packet = Buffer.from(`RELAYZERO_WHO:${cleanId}`, 'utf8')
+            for (const addr of subnetBroadcastAddresses()) {
+              probe?.send(packet, LAN_DISCOVERY_UDP_PORT, addr)
+            }
+          } catch {
+            // ignore broadcast failures
+          }
+        })
+      } catch {
+        resolve(Array.from(found))
+        return
+      }
+
+      setTimeout(() => {
+        try {
+          probe?.close()
+        } catch {
+          // ignore
+        }
+        resolve(Array.from(found))
+      }, timeoutMs)
+    })
+  }
+
   async close(): Promise<void> {
+    if (this.udpSocket) {
+      try {
+        this.udpSocket.close()
+      } catch {
+        // ignore
+      }
+      this.udpSocket = null
+    }
     for (const client of this.wss.clients) {
       try {
         client.close()
@@ -144,7 +288,7 @@ export class RelayZeroServer {
     })
   }
 
-  private handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
@@ -197,6 +341,14 @@ export class RelayZeroServer {
           lanWsUrls: lanIps.map((ip) => `ws://${ip}:${this.boundPort}`)
         })
       )
+      return
+    }
+
+    if (reqUrl.pathname === '/discover') {
+      const discoveryId = reqUrl.searchParams.get('discoveryId') ?? ''
+      const wsUrls = await this.discoverLanSenders(discoveryId)
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ wsUrls }))
       return
     }
 
@@ -268,7 +420,6 @@ export class RelayZeroServer {
       const outSocket = this.pickTargetSocket(targetPeer)
       if (!outSocket) return
 
-      // Zero rate throttle, zero byte cap — pure multi-lane blind encrypted forwarding
       this.relayedPackets += 1
       this.relayedBytes += buf.byteLength
       outSocket.send(buf, { binary: true })

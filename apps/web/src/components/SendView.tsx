@@ -79,6 +79,7 @@ export function SendView() {
     sendJoinCode,
     sendPeers,
     lanShareOrigins,
+    selectedLanOrigin,
     pairedDevices,
     invitingDeviceKey,
     addSendFiles,
@@ -89,6 +90,7 @@ export function SendView() {
     clearSendDraft,
     startShareSession,
     endShareSession,
+    setSelectedLanOrigin,
     invitePairedDevice,
     pairConnectedPeer,
     pushToast
@@ -132,11 +134,16 @@ export function SendView() {
   }
 
   const preferredOrigin =
+    selectedLanOrigin ??
     lanShareOrigins[0] ??
     (typeof window !== 'undefined' && window.location.protocol.startsWith('http')
       ? window.location.origin
       : 'http://localhost:8787')
-  const webShareUrl = `${preferredOrigin}/#${sendJoinCode}`
+  const fallbackOrigins = lanShareOrigins.filter((o) => o !== preferredOrigin).slice(0, 2)
+  const webShareUrl =
+    fallbackOrigins.length > 0
+      ? `${preferredOrigin}/?r=${encodeURIComponent(fallbackOrigins.join(','))}#${sendJoinCode}`
+      : `${preferredOrigin}/#${sendJoinCode}`
 
   if (sendPhase === 'sharing') {
     const onlinePaired = pairedDevices.filter((d) => d.online)
@@ -219,6 +226,30 @@ export function SendView() {
                     {copiedKey === 'link' ? 'Copied link' : 'Copy link'}
                   </button>
                 </div>
+                {lanShareOrigins.length > 0 && (
+                  <div className='mt-2 space-y-1 text-[11px] text-slate-500 dark:text-slate-400'>
+                    <div className='flex flex-wrap items-center gap-1.5'>
+                      <span>LAN host:</span>
+                      {lanShareOrigins.map((origin) => (
+                        <button
+                          key={origin}
+                          type='button'
+                          onClick={() => setSelectedLanOrigin(origin)}
+                          className={`rounded-md px-2 py-0.5 font-mono transition ${
+                            preferredOrigin === origin
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {origin.replace(/^https?:\/\//, '')}
+                        </button>
+                      ))}
+                    </div>
+                    <p>
+                      Both devices must be on the same Wi-Fi (allow TCP port 8787 in Windows Firewall if prompted) or use the same custom relay URL in Settings.
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
 
